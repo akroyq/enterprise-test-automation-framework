@@ -2,10 +2,98 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 from typing import Optional
+from pathlib import Path
+import os
+import sqlite3
 import uuid
 
+DB_PATH = Path(os.environ.get("CLAIMS_DB_PATH", Path(__file__).resolve().parent / "claims.db"))
+
+
+class SQLiteClaimsStore:
+    """SQLite-backed store with dict-like interface for claims persistence."""
+
+    def __init__(self, db_path: Path):
+        self.db_path = db_path
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_db(self) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS claims (
+                    id TEXT PRIMARY KEY,
+                    policy_id TEXT NOT NULL,
+                    product TEXT NOT NULL,
+                    claim_amount REAL NOT NULL,
+                    deductible REAL NOT NULL,
+                    claim_description TEXT,
+                    status TEXT NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+
+    @staticmethod
+    def _row_to_dict(row: sqlite3.Row) -> dict:
+        return {
+            "id": row["id"],
+            "policy_id": row["policy_id"],
+            "product": row["product"],
+            "claim_amount": row["claim_amount"],
+            "deductible": row["deductible"],
+            "claim_description": row["claim_description"],
+            "status": row["status"],
+        }
+
+    def __contains__(self, claim_id: str) -> bool:
+        with self._connect() as conn:
+            row = conn.execute("SELECT 1 FROM claims WHERE id = ?", (claim_id,)).fetchone()
+            return row is not None
+
+    def __getitem__(self, claim_id: str) -> dict:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM claims WHERE id = ?", (claim_id,)).fetchone()
+            if row is None:
+                raise KeyError(claim_id)
+            return self._row_to_dict(row)
+
+    def __setitem__(self, claim_id: str, value: dict) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO claims
+                    (id, policy_id, product, claim_amount, deductible, claim_description, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    claim_id,
+                    value["policy_id"],
+                    value["product"],
+                    value["claim_amount"],
+                    value["deductible"],
+                    value.get("claim_description"),
+                    value["status"],
+                ),
+            )
+
+    def values(self) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM claims ORDER BY created_at ASC").fetchall()
+            return [self._row_to_dict(r) for r in rows]
+
+    def clear(self) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM claims")
+
+
 app = FastAPI(title="Insurance Claims Demo Service")
-claims = {}
+claims = SQLiteClaimsStore(DB_PATH)
 
 class ClaimCreate(BaseModel):
     policy_id: str = Field(min_length=1, max_length=50)
