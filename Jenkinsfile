@@ -73,9 +73,9 @@ pipeline {
         }
 
         // ----------------------------------------------------------------------
-        // Stage 3: Wake up & verify Remote QA environment (no localhost fallback)
+        // Stage 3: Trigger Render QA Deploy (after Unit Tests pass) & Poll /docs
         // ----------------------------------------------------------------------
-        stage('3. Resolve QA Environment') {
+        stage('3. Deploy & Verify QA Environment') {
             steps {
                 script {
                     def qaUrl = (params.TARGET_ENV_URL?.trim())
@@ -83,12 +83,31 @@ pipeline {
                         : env.DEFAULT_QA_URL
                     qaUrl = qaUrl.replaceAll('/+$', '')
 
-                    // Poll /docs up to 90s (30 attempts * 3s) to allow Render free-tier cold start
+                    // Trigger Render QA Deploy Hook if configured in Jenkins Credentials
+                    def hookTriggered = false
+                    try {
+                        withCredentials([string(credentialsId: 'RENDER_QA_DEPLOY_HOOK', variable: 'QA_DEPLOY_HOOK')]) {
+                            if (QA_DEPLOY_HOOK?.trim()) {
+                                echo 'Unit tests passed! Triggering Render QA Deploy Hook...'
+                                sh 'curl -sf -X POST "${QA_DEPLOY_HOOK}" > /dev/null'
+                                hookTriggered = true
+                            }
+                        }
+                    } catch (err) {
+                        echo 'RENDER_QA_DEPLOY_HOOK credential not configured yet; skipping deploy trigger and verifying QA URL directly.'
+                    }
+
+                    if (hookTriggered) {
+                        echo 'Waiting 15s for Render QA deployment to start...'
+                        sleep 15
+                    }
+
+                    // Poll /docs up to 180s (36 attempts * 5s) for Render deploy + cold start
                     sh """
                         python3 -c "
 import urllib.request, time, sys
 url = '${qaUrl}/docs'
-for attempt in range(1, 31):
+for attempt in range(1, 37):
     try:
         req = urllib.request.Request(url, headers={'User-Agent': 'Jenkins-CI-HealthCheck/1.0'})
         with urllib.request.urlopen(req, timeout=10) as resp:
@@ -96,9 +115,9 @@ for attempt in range(1, 31):
                 print(f'Live QA ready on attempt {attempt}: {url}')
                 sys.exit(0)
     except Exception as e:
-        print(f'Waiting for Live QA ({attempt}/30)... {e}')
-        time.sleep(3)
-print('Live QA health check timed out after 90s.')
+        print(f'Waiting for Live QA ({attempt}/36)... {e}')
+        time.sleep(5)
+print('Live QA health check timed out after 180s.')
 sys.exit(1)
 "
                     """
