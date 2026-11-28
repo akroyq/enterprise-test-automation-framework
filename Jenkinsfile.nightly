@@ -93,8 +93,11 @@ except Exception as e:
                         env.TARGET_QA_URL = qaUrl
                     }
 
-                    // Fallback to testng.xml if TEST_SUITE parameter is not yet initialized on first build
-                    env.RESOLVED_SUITE = (params.TEST_SUITE?.trim()) ? params.TEST_SUITE.trim() : 'src/test/resources/testng.xml'
+                    // Fallback to testng.xml if TEST_SUITE is empty or legacy testng-crossbrowser.xml
+                    def rawSuite = params.TEST_SUITE?.trim()
+                    env.RESOLVED_SUITE = (rawSuite && rawSuite != 'src/test/resources/testng-crossbrowser.xml')
+                        ? rawSuite
+                        : 'src/test/resources/testng.xml'
                     echo "Using TARGET_QA_URL=${env.TARGET_QA_URL} | Suite=${env.RESOLVED_SUITE}"
                 }
             }
