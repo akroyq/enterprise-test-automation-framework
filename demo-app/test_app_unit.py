@@ -189,3 +189,34 @@ def test_assessor_integration():
     data = response.json()
     assert data["accepted"] is True
     assert data["correlation_id"].startswith("CORR-")
+
+
+def test_create_claim_with_priority_and_default():
+    """Verify claim_priority supports P1/P2/P3, defaults to P2, and rejects invalid values."""
+    res_p1 = client.post("/claims", json={
+        "policy_id": "POL-PRI-001",
+        "product": "auto",
+        "claim_amount": 500.0,
+        "deductible": 50.0,
+        "claim_priority": "P1"
+    })
+    assert res_p1.status_code == 201
+    assert res_p1.json()["claim_priority"] == "P1"
+
+    res_default = client.post("/claims", json={
+        "policy_id": "POL-PRI-002",
+        "product": "health",
+        "claim_amount": 500.0,
+        "deductible": 50.0
+    })
+    assert res_default.status_code == 201
+    assert res_default.json()["claim_priority"] == "P2"
+
+    res_invalid = client.post("/claims", json={
+        "policy_id": "POL-PRI-003",
+        "product": "auto",
+        "claim_amount": 500.0,
+        "deductible": 50.0,
+        "claim_priority": "P4"
+    })
+    assert res_invalid.status_code == 422
