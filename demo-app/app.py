@@ -107,7 +107,7 @@ class ClaimCreate(BaseModel):
     claim_amount: float = Field(ge=0)
     deductible: float = Field(ge=0)
     claim_description: Optional[str] = Field(default="Standard claim request", max_length=200)
-    claim_priority: Literal["P1", "P2", "P3"] = Field(default="P2")
+    claim_priority: Literal["P1", "P2", "P3", "P4"] = Field(default="P2")
 
 @app.get("/", response_class=HTMLResponse)
 def home():
@@ -329,6 +329,7 @@ def home():
           <option value="P1">P1</option>
           <option value="P2" selected>P2</option>
           <option value="P3">P3</option>
+          <option value="P4">P4</option>
         </select>
       </div>
 

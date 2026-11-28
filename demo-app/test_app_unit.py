@@ -192,7 +192,7 @@ def test_assessor_integration():
 
 
 def test_create_claim_with_priority_and_default():
-    """Verify claim_priority supports P1/P2/P3, defaults to P2, and rejects invalid values."""
+    """Verify claim_priority supports P1/P2/P3/P4, defaults to P2, and rejects invalid values."""
     res_p1 = client.post("/claims", json={
         "policy_id": "POL-PRI-001",
         "product": "auto",
@@ -202,6 +202,16 @@ def test_create_claim_with_priority_and_default():
     })
     assert res_p1.status_code == 201
     assert res_p1.json()["claim_priority"] == "P1"
+
+    res_p4 = client.post("/claims", json={
+        "policy_id": "POL-PRI-004",
+        "product": "auto",
+        "claim_amount": 500.0,
+        "deductible": 50.0,
+        "claim_priority": "P4"
+    })
+    assert res_p4.status_code == 201
+    assert res_p4.json()["claim_priority"] == "P4"
 
     res_default = client.post("/claims", json={
         "policy_id": "POL-PRI-002",
@@ -217,6 +227,6 @@ def test_create_claim_with_priority_and_default():
         "product": "auto",
         "claim_amount": 500.0,
         "deductible": 50.0,
-        "claim_priority": "P4"
+        "claim_priority": "P5"
     })
     assert res_invalid.status_code == 422
