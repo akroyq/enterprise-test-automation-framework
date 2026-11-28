@@ -1,22 +1,29 @@
 // ==============================================================================
 // Jenkins Declarative Pipeline: Nightly UI Regression (Live QA - Headless Chrome)
 // ==============================================================================
-// Runs daily at 00:00 UTC (05:30 IST) on Headless Chrome.
+// Scheduled to run daily at 00:00 UTC (05:30 IST) on Headless Chrome.
+// Can also be triggered manually via "Build with Parameters".
 // ==============================================================================
 
 pipeline {
+    // Run on any available Jenkins agent
     agent any
 
+    // Nightly cron schedule: minute(0) hour(0) every day
     triggers {
         cron('0 0 * * *')
     }
 
     options {
+        // Keep last 10 nightly build records to save EC2 disk space
         buildDiscarder(logRotator(numToKeepStr: '10'))
+        // Prevent overlapping nightly runs on t3.micro
         disableConcurrentBuilds()
+        // Show timestamps in console output
         timestamps()
     }
 
+    // Parameters for manual nightly runs
     parameters {
         choice(
             name: 'TEST_SUITE',
@@ -34,6 +41,7 @@ pipeline {
         )
     }
 
+    // Default environment configuration
     environment {
         DEFAULT_QA_URL = 'https://insurance-claims-demo.onrender.com'
         ENV            = 'QA'
@@ -41,6 +49,9 @@ pipeline {
     }
 
     stages {
+        // ----------------------------------------------------------------------
+        // Stage 1: Verify remote QA is awake; start local FastAPI fallback if not
+        // ----------------------------------------------------------------------
         stage('1. Resolve QA Environment') {
             steps {
                 script {
@@ -85,6 +96,9 @@ except Exception as e:
             }
         }
 
+        // ----------------------------------------------------------------------
+        // Stage 2: Run Selenium UI regression suite on Headless Chrome
+        // ----------------------------------------------------------------------
         stage('2. Nightly UI Regression: Chrome (Headless)') {
             steps {
                 sh 'BASE_URL="${TARGET_QA_URL}" BROWSER=chrome mvn test -B -f automation/pom.xml -pl ui-selenium -am -DsuiteXmlFile="${TEST_SUITE}" -Dbrowser=chrome'
@@ -92,6 +106,9 @@ except Exception as e:
         }
     }
 
+    // --------------------------------------------------------------------------
+    // Post-Build Actions: Stop fallback server & archive reports/screenshots
+    // --------------------------------------------------------------------------
     post {
         always {
             sh '''
