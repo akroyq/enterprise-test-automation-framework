@@ -73,7 +73,7 @@ pipeline {
         }
 
         // ----------------------------------------------------------------------
-        // Stage 3: Health-check remote QA; launch local FastAPI fallback if down
+        // Stage 3: Wake up & verify Remote QA environment (no localhost fallback)
         // ----------------------------------------------------------------------
         stage('3. Resolve QA Environment') {
             steps {
@@ -83,41 +83,26 @@ pipeline {
                         : env.DEFAULT_QA_URL
                     qaUrl = qaUrl.replaceAll('/+$', '')
 
-                    // Exit code 0 = remote QA healthy; exit code 2 = unreachable -> start fallback
-                    def status = sh(
-                        script: """
-                            python3 -c "
-import urllib.request, sys
+                    // Poll /docs up to 90s (30 attempts * 3s) to allow Render free-tier cold start
+                    sh """
+                        python3 -c "
+import urllib.request, time, sys
 url = '${qaUrl}/docs'
-try:
-    req = urllib.request.Request(url, headers={'User-Agent': 'Jenkins-CI-HealthCheck/1.0'})
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        if resp.status == 200:
-            print('Live QA ready:', url)
-            sys.exit(0)
-except Exception as e:
-    print('Remote QA unavailable:', e)
-    sys.exit(2)
+for attempt in range(1, 31):
+    try:
+        req = urllib.request.Request(url, headers={'User-Agent': 'Jenkins-CI-HealthCheck/1.0'})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            if resp.status == 200:
+                print(f'Live QA ready on attempt {attempt}: {url}')
+                sys.exit(0)
+    except Exception as e:
+        print(f'Waiting for Live QA ({attempt}/30)... {e}')
+        time.sleep(3)
+print('Live QA health check timed out after 90s.')
+sys.exit(1)
 "
-                        """,
-                        returnStatus: true
-                    )
-
-                    if (status == 2) {
-                        echo 'Remote QA unavailable. Starting local FastAPI fallback on port 8000...'
-                        sh '''
-                            JENKINS_NODE_COOKIE=dontKillMe nohup .venv/bin/uvicorn app:app --app-dir demo-app --host 127.0.0.1 --port 8000 > app_fallback.log 2>&1 &
-                            echo $! > app_fallback.pid
-                            sleep 3
-                            curl -sf http://127.0.0.1:8000/docs > /dev/null
-                        '''
-                        env.TARGET_QA_URL = 'http://localhost:8000'
-                    } else if (status != 0) {
-                        error("QA health check failed with exit code ${status}")
-                    } else {
-                        env.TARGET_QA_URL = qaUrl
-                    }
-
+                    """
+                    env.TARGET_QA_URL = qaUrl
                     echo "Using TARGET_QA_URL=${env.TARGET_QA_URL}"
                 }
             }
@@ -146,17 +131,10 @@ except Exception as e:
     }
 
     // --------------------------------------------------------------------------
-    // Post-Build Actions: Always clean up fallback server & archive test reports
+    // Post-Build Actions: Publish Surefire results & archive ExtentReports
     // --------------------------------------------------------------------------
     post {
         always {
-            // Stop local fallback FastAPI server if it was started during Stage 3
-            sh '''
-                if [ -f app_fallback.pid ]; then
-                    kill $(cat app_fallback.pid) || true
-                    rm -f app_fallback.pid
-                fi
-            '''
             // Publish TestNG Surefire XML results in Jenkins UI
             junit allowEmptyResults: true, testResults: '**/target/surefire-reports/*.xml'
             // Archive ExtentReports HTML, Surefire logs, and failure screenshots
