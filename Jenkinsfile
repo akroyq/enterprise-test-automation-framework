@@ -106,9 +106,10 @@ except Exception as e:
                     if (status == 2) {
                         echo 'Remote QA unavailable. Starting local FastAPI fallback on port 8000...'
                         sh '''
-                            nohup .venv/bin/uvicorn app:app --app-dir demo-app --host 127.0.0.1 --port 8000 > app_fallback.log 2>&1 &
+                            JENKINS_NODE_COOKIE=dontKillMe nohup .venv/bin/uvicorn app:app --app-dir demo-app --host 127.0.0.1 --port 8000 > app_fallback.log 2>&1 &
                             echo $! > app_fallback.pid
                             sleep 3
+                            curl -sf http://127.0.0.1:8000/docs > /dev/null
                         '''
                         env.TARGET_QA_URL = 'http://localhost:8000'
                     } else if (status != 0) {
