@@ -1,8 +1,8 @@
 // ==============================================================================
-// Jenkins Declarative Pipeline: Nightly UI Regression (Live QA - Headless Chrome)
+// Jenkins Declarative Pipeline: Nightly API & UI Regression (Live QA)
 // ==============================================================================
-// Scheduled to run daily at 00:00 UTC (05:30 IST) on Headless Chrome.
-// Can also be triggered manually via "Build with Parameters".
+// Scheduled to run daily at 00:00 UTC (05:30 IST) for both API (REST Assured)
+// and UI (Headless Chrome). Can also be triggered manually via Jenkins UI.
 // ==============================================================================
 
 pipeline {
@@ -28,11 +28,10 @@ pipeline {
         choice(
             name: 'TEST_SUITE',
             choices: [
-                'src/test/resources/testng-crossbrowser.xml',
                 'src/test/resources/testng.xml',
                 'src/test/resources/testng-smoke.xml'
             ],
-            description: 'TestNG Suite XML file to execute'
+            description: 'TestNG Suite XML file to execute for API & UI'
         )
         string(
             name: 'TARGET_ENV_URL',
@@ -93,16 +92,29 @@ except Exception as e:
                     } else {
                         env.TARGET_QA_URL = qaUrl
                     }
+
+                    // Fallback to testng.xml if TEST_SUITE parameter is not yet initialized on first build
+                    env.RESOLVED_SUITE = (params.TEST_SUITE?.trim()) ? params.TEST_SUITE.trim() : 'src/test/resources/testng.xml'
+                    echo "Using TARGET_QA_URL=${env.TARGET_QA_URL} | Suite=${env.RESOLVED_SUITE}"
                 }
             }
         }
 
         // ----------------------------------------------------------------------
-        // Stage 2: Run Selenium UI regression suite on Headless Chrome
+        // Stage 2: Run REST Assured API regression suite
         // ----------------------------------------------------------------------
-        stage('2. Nightly UI Regression: Chrome (Headless)') {
+        stage('2. Nightly API Regression (REST Assured)') {
             steps {
-                sh 'BASE_URL="${TARGET_QA_URL}" BROWSER=chrome mvn test -B -f automation/pom.xml -pl ui-selenium -am -DsuiteXmlFile="${TEST_SUITE}" -Dbrowser=chrome'
+                sh 'BASE_URL="${TARGET_QA_URL}" mvn test -B -f automation/pom.xml -pl api-restassured -am -DsuiteXmlFile="${RESOLVED_SUITE}"'
+            }
+        }
+
+        // ----------------------------------------------------------------------
+        // Stage 3: Run Selenium UI regression suite on Headless Chrome
+        // ----------------------------------------------------------------------
+        stage('3. Nightly UI Regression: Chrome (Headless)') {
+            steps {
+                sh 'BASE_URL="${TARGET_QA_URL}" BROWSER=chrome mvn test -B -f automation/pom.xml -pl ui-selenium -am -DsuiteXmlFile="${RESOLVED_SUITE}" -Dbrowser=chrome'
             }
         }
     }
