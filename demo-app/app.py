@@ -1,7 +1,7 @@
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
-from typing import Optional
+from typing import Literal, Optional
 from pathlib import Path
 import os
 import sqlite3
@@ -33,11 +33,15 @@ class SQLiteClaimsStore:
                     claim_amount REAL NOT NULL,
                     deductible REAL NOT NULL,
                     claim_description TEXT,
+                    claim_priority TEXT NOT NULL DEFAULT 'P2',
                     status TEXT NOT NULL,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
                 """
             )
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(claims)").fetchall()}
+            if "claim_priority" not in cols:
+                conn.execute("ALTER TABLE claims ADD COLUMN claim_priority TEXT NOT NULL DEFAULT 'P2'")
 
     @staticmethod
     def _row_to_dict(row: sqlite3.Row) -> dict:
@@ -48,6 +52,7 @@ class SQLiteClaimsStore:
             "claim_amount": row["claim_amount"],
             "deductible": row["deductible"],
             "claim_description": row["claim_description"],
+            "claim_priority": row["claim_priority"],
             "status": row["status"],
         }
 
@@ -68,8 +73,8 @@ class SQLiteClaimsStore:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO claims
-                    (id, policy_id, product, claim_amount, deductible, claim_description, status)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                    (id, policy_id, product, claim_amount, deductible, claim_description, claim_priority, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     claim_id,
@@ -78,6 +83,7 @@ class SQLiteClaimsStore:
                     value["claim_amount"],
                     value["deductible"],
                     value.get("claim_description"),
+                    value.get("claim_priority", "P2"),
                     value["status"],
                 ),
             )
@@ -101,6 +107,7 @@ class ClaimCreate(BaseModel):
     claim_amount: float = Field(ge=0)
     deductible: float = Field(ge=0)
     claim_description: Optional[str] = Field(default="Standard claim request", max_length=200)
+    claim_priority: Literal["P1", "P2", "P3", "P4"] = Field(default="P2")
 
 @app.get("/", response_class=HTMLResponse)
 def home():
@@ -316,6 +323,16 @@ def home():
         <input id="claim-description" name="claim_description" aria-label="Claim Description" placeholder="e.g. Minor fender bender at intersection" />
       </div>
 
+      <div class="form-group">
+        <label for="claim-priority">Claim Priority</label>
+        <select id="claim-priority" name="claim_priority" aria-label="Claim Priority">
+          <option value="P1">P1</option>
+          <option value="P2" selected>P2</option>
+          <option value="P3">P3</option>
+          <option value="P4">P4</option>
+        </select>
+      </div>
+
       <button id="submit-claim" class="btn btn-primary" type="submit">Submit claim</button>
     </form>
 
@@ -332,6 +349,11 @@ def home():
       <div class="result-row">
         <span class="result-label">Description:</span>
         <span id="claim-desc" class="result-value" data-testid="claim-desc">-</span>
+      </div>
+
+      <div class="result-row">
+        <span class="result-label">Priority:</span>
+        <span id="claim-priority-value" class="result-value badge" data-testid="claim-priority">-</span>
       </div>
 
       <div class="result-row">
@@ -357,7 +379,8 @@ def home():
         product: byId('product').value,
         claim_amount: Number(byId('claim-amount').value),
         deductible: Number(byId('deductible').value),
-        claim_description: byId('claim-description').value || undefined
+        claim_description: byId('claim-description').value || undefined,
+        claim_priority: byId('claim-priority').value
       };
       
       try {
@@ -375,6 +398,7 @@ def home():
         byId('claim-id').textContent = data.id;
         byId('claim-status').textContent = data.status;
         byId('claim-desc').textContent = data.claim_description || 'Standard claim request';
+        byId('claim-priority-value').textContent = data.claim_priority || 'P2';
       } catch (err) {
         byId('message').textContent = 'Network error occurred';
       }
