@@ -1,0 +1,118 @@
+// ==============================================================================
+// Jenkins Declarative Pipeline: Nightly Cross-Browser Regression (Live QA)
+// ==============================================================================
+// Runs daily at 00:00 UTC (05:30 IST) sequentially on Chrome & Firefox
+// so a t3.micro EC2 instance does not run out of memory.
+// ==============================================================================
+
+pipeline {
+    agent any
+
+    triggers {
+        cron('0 0 * * *')
+    }
+
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+        disableConcurrentBuilds()
+        timestamps()
+    }
+
+    parameters {
+        choice(
+            name: 'TEST_SUITE',
+            choices: [
+                'src/test/resources/testng-crossbrowser.xml',
+                'src/test/resources/testng.xml',
+                'src/test/resources/testng-smoke.xml'
+            ],
+            description: 'TestNG Suite XML file to execute'
+        )
+        string(
+            name: 'TARGET_ENV_URL',
+            defaultValue: '',
+            description: 'Optional QA Base URL override (leave empty for default QA URL)'
+        )
+    }
+
+    environment {
+        DEFAULT_QA_URL = 'https://insurance-claims-demo.onrender.com'
+        ENV            = 'QA'
+        HEADLESS       = 'true'
+    }
+
+    stages {
+        stage('1. Resolve QA Environment') {
+            steps {
+                script {
+                    def qaUrl = (params.TARGET_ENV_URL?.trim()) ? params.TARGET_ENV_URL.trim() : env.DEFAULT_QA_URL
+                    qaUrl = qaUrl.replaceAll('/+$', '')
+
+                    def status = sh(
+                        script: """
+                            python3 -c "
+import urllib.request, sys
+url = '${qaUrl}/docs'
+try:
+    req = urllib.request.Request(url, headers={'User-Agent': 'Jenkins-Nightly-Bot/1.0'})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        if resp.status == 200:
+            print('Live QA ready:', url)
+            sys.exit(0)
+except Exception as e:
+    print('Remote QA unavailable:', e)
+    sys.exit(2)
+"
+                        """,
+                        returnStatus: true
+                    )
+
+                    if (status == 2) {
+                        echo 'Remote QA unavailable. Starting local FastAPI fallback on port 8000...'
+                        sh '''
+                            python3 -m venv .venv
+                            .venv/bin/pip install -q -r demo-app/requirements.txt
+                            nohup .venv/bin/uvicorn app:app --app-dir demo-app --host 127.0.0.1 --port 8000 > app_fallback.log 2>&1 &
+                            echo $! > app_fallback.pid
+                            sleep 3
+                        '''
+                        env.TARGET_QA_URL = 'http://localhost:8000'
+                    } else if (status != 0) {
+                        error("QA health check failed with exit code ${status}")
+                    } else {
+                        env.TARGET_QA_URL = qaUrl
+                    }
+                }
+            }
+        }
+
+        stage('2. Cross-Browser UI: Chrome (Headless)') {
+            steps {
+                catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+                    sh 'BASE_URL="${TARGET_QA_URL}" BROWSER=chrome mvn test -B -f automation/pom.xml -pl ui-selenium -am -DsuiteXmlFile="${TEST_SUITE}" -Dbrowser=chrome'
+                }
+            }
+        }
+
+        stage('3. Cross-Browser UI: Firefox (Headless)') {
+            steps {
+                catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+                    sh 'BASE_URL="${TARGET_QA_URL}" BROWSER=firefox mvn test -B -f automation/pom.xml -pl ui-selenium -am -DsuiteXmlFile="${TEST_SUITE}" -Dbrowser=firefox'
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            sh '''
+                if [ -f app_fallback.pid ]; then
+                    kill $(cat app_fallback.pid) || true
+                    rm -f app_fallback.pid
+                fi
+            '''
+            junit allowEmptyResults: true, testResults: '**/target/surefire-reports/*.xml'
+            archiveArtifacts artifacts: '**/target/extent-reports/**, **/target/surefire-reports/**, **/target/screenshots/**', allowEmptyArchive: true
+        }
+    }
+}
