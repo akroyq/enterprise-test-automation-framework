@@ -18,13 +18,18 @@
 #    - Stage 5: Quality Gate Evaluation & ExtentReports 5.x HTML Archival (14 Days)
 # ==============================================================================
 
+# Display name of the workflow in the GitHub Actions UI
 name: Enterprise Quality CI/CD Pipeline
 
+# Event triggers that start this pipeline
 on:
+  # Run full pipeline (Stages 1–5) on direct pushes or merges to main/master/qa
   push:
     branches: [ main, master, qa ]
+  # Run fast pre-merge checks (Stages 1–2 only) on Pull Requests targeting main/master/qa
   pull_request:
     branches: [ main, master, qa ]
+  # Allow manual execution from the GitHub Actions tab with an optional custom QA URL
   workflow_dispatch:
     inputs:
       target_env_url:
@@ -32,13 +37,15 @@ on:
         required: false
         default: ''
 
+# Prevent redundant runs on the same branch/PR by cancelling older in-progress runs
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Global environment variables shared across all jobs in this workflow
 env:
-  DEFAULT_QA_URL: "https://insurance-claims-demo.onrender.com"
-  ENV_NAME: "QA"
+  DEFAULT_QA_URL: "https://insurance-claims-demo.onrender.com" # Fallback Render QA URL
+  ENV_NAME: "QA"                                              # Logical environment label for reports
 
 jobs:
   # ============================================================================
@@ -46,11 +53,13 @@ jobs:
   # ============================================================================
   build:
     name: "Stage 1: Build & Verify Modules"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-latest # GitHub-hosted Ubuntu runner
     steps:
+      # Clone the repository onto the runner
       - name: Checkout Source Code
         uses: actions/checkout@v4
 
+      # Install JDK 17 (Eclipse Temurin) and cache ~/.m2 Maven dependencies for faster builds
       - name: Set up Java 17 (Temurin)
         uses: actions/setup-java@v4
         with:
@@ -58,6 +67,7 @@ jobs:
           java-version: '17'
           cache: 'maven'
 
+      # Compile main and test sources across all Maven modules without running tests yet
       - name: Compile Parent and All Submodules
         run: |
           echo "Compiling all modules (automation-core, api-restassured, ui-selenium)..."
@@ -68,12 +78,14 @@ jobs:
   # ============================================================================
   unit-tests:
     name: "Stage 2: Fast Pre-Merge Unit Tests Gate"
-    needs: build
+    needs: build           # Run only after Stage 1 (build) succeeds
     runs-on: ubuntu-latest
     steps:
+      # Clone the repository onto the runner
       - name: Checkout Source Code
         uses: actions/checkout@v4
 
+      # Install Python 3.12 and cache pip packages based on demo-app/requirements.txt
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
@@ -81,14 +93,17 @@ jobs:
           cache: 'pip'
           cache-dependency-path: demo-app/requirements.txt
 
+      # Install FastAPI app and pytest dependencies
       - name: Install Application & Test Dependencies
         run: pip install -r demo-app/requirements.txt
 
+      # Execute fast Python unit tests for schema validation and claim calculations
       - name: Run FastAPI Microservice Unit Tests (Pytest)
         run: |
           echo "Running fast Python unit tests (< 2s SLA)..."
           pytest demo-app/test_app_unit.py -v
 
+      # Install JDK 17 with Maven cache for running Java core unit tests
       - name: Set up Java 17 (Temurin)
         uses: actions/setup-java@v4
         with:
@@ -96,11 +111,13 @@ jobs:
           java-version: '17'
           cache: 'maven'
 
+      # Run TestNG unit tests only for the 'automation-core' module
       - name: Run Core Automation Framework Unit Tests (TestNG)
         run: |
           echo "Running Java Core Framework unit tests..."
           mvn test -B -f automation/pom.xml -pl automation-core
 
+      # Write a Markdown summary table to the GitHub Actions job summary (runs even if tests fail)
       - name: Publish Unit Test Summary
         if: always()
         run: |
@@ -117,13 +134,15 @@ jobs:
   # ============================================================================
   api-tests:
     name: "Stage 3: REST Assured API Suite on Live QA"
-    needs: [build, unit-tests]
-    if: github.event_name != 'pull_request'
+    needs: [build, unit-tests]             # Wait for both build and unit-tests to pass
+    if: github.event_name != 'pull_request' # Skip live QA tests on PRs to keep PR feedback fast
     runs-on: ubuntu-latest
     steps:
+      # Clone the repository onto the runner
       - name: Checkout Source Code
         uses: actions/checkout@v4
 
+      # Install JDK 17 with Maven cache for REST Assured tests
       - name: Set up Java 17 (Temurin)
         uses: actions/setup-java@v4
         with:
@@ -131,12 +150,14 @@ jobs:
           java-version: '17'
           cache: 'maven'
 
+      # Install Python 3.12 (used for health-check polling and local fallback server if needed)
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
-      # Resolves QA URL and performs active wake-up / health check
+      # Resolve QA URL (input -> repo var -> secret -> default) and poll /docs for up to 90s.
+      # If remote Render QA is sleeping/unreachable (exit code 2), spin up a local FastAPI fallback.
       - name: Live QA Health Check & Server Wake-up
         id: qa-health
         run: |
@@ -152,7 +173,7 @@ jobs:
           print(f'Attempting to reach Live QA Server: {health_url}')
 
           healthy = False
-          for attempt in range(1, 46):
+          for attempt in range(1, 46): # 45 attempts * 2s sleep = 90s max wait for cold start
               try:
                   req = urllib.request.Request(health_url, headers={'User-Agent': 'CI-HealthCheck-Bot/1.0'})
                   with urllib.request.urlopen(req, timeout=5) as resp:
@@ -166,7 +187,7 @@ jobs:
 
           if not healthy:
               print('⚠️ Live QA remote endpoint did not respond in 90s. Starting local fallback.')
-              sys.exit(2)
+              sys.exit(2) # Signal bash block to launch local uvicorn fallback
           " || {
             EXIT_CODE=$?
             if [ $EXIT_CODE -eq 2 ]; then
@@ -180,6 +201,7 @@ jobs:
             fi
           }
 
+      # Run REST Assured API tests (-pl api-restassured) and also build required dependencies (-am)
       - name: Execute REST Assured API Tests on Live QA
         env:
           BASE_URL: ${{ env.TARGET_QA_URL }}
@@ -188,6 +210,7 @@ jobs:
           echo "Running REST Assured API tests against Target QA: $BASE_URL"
           mvn test -B -f automation/pom.xml -pl api-restassured -am
 
+      # Archive ExtentReports HTML and Surefire XML/text reports for 14 days (even on failure)
       - name: Upload API ExtentReports HTML & Surefire Artifacts
         if: always()
         uses: actions/upload-artifact@v4
@@ -198,6 +221,7 @@ jobs:
             automation/api-restassured/target/surefire-reports/
           retention-days: 14
 
+      # Append API test execution summary to the GitHub Actions UI
       - name: Publish API Test Summary
         if: always()
         run: |
@@ -215,13 +239,15 @@ jobs:
   # ============================================================================
   ui-tests:
     name: "Stage 4: UI Headless Suite on Live QA (Selenium 4)"
-    needs: api-tests
-    if: github.event_name != 'pull_request'
+    needs: api-tests                       # Run UI suite only after API tests pass
+    if: github.event_name != 'pull_request' # Skip live UI tests on PRs
     runs-on: ubuntu-latest
     steps:
+      # Clone the repository onto the runner
       - name: Checkout Source Code
         uses: actions/checkout@v4
 
+      # Install JDK 17 with Maven cache
       - name: Set up Java 17 (Temurin)
         uses: actions/setup-java@v4
         with:
@@ -229,11 +255,13 @@ jobs:
           java-version: '17'
           cache: 'maven'
 
+      # Install Python 3.12 for QA health check / fallback server
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
+      # Verify remote QA URL is reachable; otherwise launch local FastAPI app on port 8000
       - name: Resolve QA Target Environment
         id: resolve-qa
         run: |
@@ -265,6 +293,7 @@ jobs:
             fi
           }
 
+      # Run Selenium UI tests in headless Chrome against the resolved QA URL
       - name: Execute Selenium UI Tests on Live QA (Headless Chrome)
         env:
           BASE_URL: ${{ env.TARGET_QA_URL }}
@@ -275,6 +304,7 @@ jobs:
           echo "Running UI Selenium tests against Target QA: $BASE_URL"
           mvn test -B -f automation/pom.xml -pl ui-selenium -am
 
+      # Upload ExtentReports, failure screenshots, and Surefire logs for 14 days
       - name: Upload UI ExtentReports HTML, Screenshots & Surefire Artifacts
         if: always()
         uses: actions/upload-artifact@v4
@@ -286,6 +316,7 @@ jobs:
             automation/ui-selenium/target/screenshots/
           retention-days: 14
 
+      # Append UI test execution summary to the GitHub Actions UI
       - name: Publish UI Test Summary
         if: always()
         run: |
@@ -303,10 +334,11 @@ jobs:
   # ============================================================================
   quality-gate:
     name: "Stage 5: Quality Gate Enforcement Verdict"
-    needs: [build, unit-tests, api-tests, ui-tests]
-    if: always()
+    needs: [build, unit-tests, api-tests, ui-tests] # Aggregate results from all previous stages
+    if: always()                                    # Always run to publish the final verdict even if an earlier job failed
     runs-on: ubuntu-latest
     steps:
+      # Evaluate job results differently depending on whether this is a PR or a push/merge
       - name: Evaluate Quality Gates & Publish Executive Summary
         run: |
           EVENT="${{ github.event_name }}"
@@ -319,6 +351,7 @@ jobs:
           echo "" >> $GITHUB_STEP_SUMMARY
           
           if [ "$EVENT" == "pull_request" ]; then
+            # Pre-Merge PR Gate: Only Stages 1 and 2 are required
             echo "### ⚡ Pre-Merge PR Gate (Fast Developer Feedback)" >> $GITHUB_STEP_SUMMARY
             echo "| Gate | Stage | Result | Quality SLA / Threshold |" >> $GITHUB_STEP_SUMMARY
             echo "| :--- | :--- | :--- | :--- |" >> $GITHUB_STEP_SUMMARY
@@ -327,6 +360,7 @@ jobs:
             echo "| **Live QA Suites (API & UI)** | Stage 3 & 4 | ⏭️ DEFERRED | Runs automatically upon merge to 'qa' branch |" >> $GITHUB_STEP_SUMMARY
             echo "" >> $GITHUB_STEP_SUMMARY
             
+            # Fail the PR check if either build or unit tests failed
             if [ "$BUILD_STATUS" != "success" ] || [ "$UNIT_STATUS" != "success" ]; then
               echo "### ❌ Pre-Merge Gate FAILED" >> $GITHUB_STEP_SUMMARY
               echo "Build or unit test assertions failed. Merge to 'qa' is blocked." >> $GITHUB_STEP_SUMMARY
@@ -336,6 +370,7 @@ jobs:
               echo "All unit tests and build checks passed cleanly! Pull Request is approved to merge into 'qa'." >> $GITHUB_STEP_SUMMARY
             fi
           else
+            # Post-Merge QA Gate: All 4 execution stages (Build, Unit, API, UI) must succeed
             echo "### 🔬 Post-Merge Dedicated QA Quality Gate" >> $GITHUB_STEP_SUMMARY
             echo "| Pipeline Gate | Stage | Result | Quality SLA / Threshold |" >> $GITHUB_STEP_SUMMARY
             echo "| :--- | :--- | :--- | :--- |" >> $GITHUB_STEP_SUMMARY
@@ -346,6 +381,7 @@ jobs:
             echo "| **Artifact Retention** | Stage 5 (ExtentReports) | ✅ ACTIVE | 14-day retention for Spark HTML & Screenshots |" >> $GITHUB_STEP_SUMMARY
             echo "" >> $GITHUB_STEP_SUMMARY
             
+            # Enforce zero-failure policy across all stages
             if [ "$BUILD_STATUS" != "success" ] || [ "$UNIT_STATUS" != "success" ] || [ "$API_STATUS" != "success" ] || [ "$UI_STATUS" != "success" ]; then
               echo "### ❌ Post-Merge QA Quality Gate FAILED" >> $GITHUB_STEP_SUMMARY
               echo "One or more blocking quality gates did not meet the zero-defect SLA threshold." >> $GITHUB_STEP_SUMMARY

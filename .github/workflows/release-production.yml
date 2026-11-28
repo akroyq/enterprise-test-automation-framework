@@ -10,8 +10,10 @@
 #   touches the live Production environment.
 # ==============================================================================
 
+# Display name of the workflow in the GitHub Actions UI
 name: Production Release & Deployment Gate
 
+# Workflow triggers: SemVer git tags or manual promotion by a Release Manager
 on:
   # Trigger 1: Release Tag Creation (e.g., git tag v1.0.0 && git push origin v1.0.0)
   push:
@@ -40,6 +42,7 @@ on:
         required: true
         default: 'APPROVE_PRODUCTION_DEPLOYMENT'
 
+# Serialize production releases; never cancel an active production deployment
 concurrency:
   group: production-release
   cancel-in-progress: false # Never cancel an ongoing production deployment
@@ -54,9 +57,11 @@ jobs:
     name: "Stage 1: QA Release Sign-off Verification"
     runs-on: ubuntu-latest
     steps:
+      # Clone the tagged/selected commit
       - name: Checkout Code
         uses: actions/checkout@v4
 
+      # Install JDK 17 (Temurin) with Maven dependency caching
       - name: Set up Java 17 (Temurin)
         uses: actions/setup-java@v4
         with:
@@ -64,11 +69,13 @@ jobs:
           java-version: '17'
           cache: 'maven'
 
+      # Compile all automation modules to guarantee build integrity
       - name: Verify Build & Compile
         run: |
           echo "Verifying code integrity for release ${{ github.event.inputs.release_version || github.ref_name }}..."
           mvn clean test-compile -B -f automation/pom.xml
 
+      # Run REST Assured API suite against QA unless explicitly skipped in manual dispatch
       - name: Execute QA Release Verification Tests
         if: ${{ github.event.inputs.run_full_regression_on_qa_first != false }}
         env:
@@ -78,6 +85,7 @@ jobs:
           echo "Running pre-flight verification on QA environment..."
           mvn test -B -f automation/pom.xml -pl api-restassured -am
 
+      # Record QA sign-off status in the GitHub Actions Summary
       - name: Record QA Sign-off
         run: |
           echo "### ✅ Stage 1: QA Sign-off Verified" >> $GITHUB_STEP_SUMMARY
@@ -97,16 +105,17 @@ jobs:
   # ============================================================================
   deploy-production:
     name: "Stage 2: Production Deployment (Human Approval Protected)"
-    needs: verify-qa-gate
+    needs: verify-qa-gate # Blocked until Stage 1 (QA sign-off) succeeds
     runs-on: ubuntu-latest
     environment:
-      name: production
+      name: production     # Links this job to GitHub's protected 'production' environment
       url: ${{ github.event.inputs.production_url || 'https://insurance-claims-prod.onrender.com' }}
     steps:
+      # Clone the release commit
       - name: Checkout Code
         uses: actions/checkout@v4
 
-      # Gate Check: Validate manual authorization confirmation string
+      # Gate Check: Validate manual authorization confirmation string from workflow_dispatch
       - name: Verify Human Authorization Sign-Off
         run: |
           CONFIRMATION="${{ github.event.inputs.manual_approval_confirmation || 'APPROVE_PRODUCTION_DEPLOYMENT' }}"
@@ -117,6 +126,7 @@ jobs:
           fi
           echo "✅ Human operator authorization confirmed by operator: ${{ github.actor }}"
 
+      # Trigger live deployment via Render Deploy Hook (if configured in repository secrets)
       - name: Trigger Production Deployment
         run: |
           PROD_URL="${{ github.event.inputs.production_url || 'https://insurance-claims-prod.onrender.com' }}"
@@ -131,6 +141,7 @@ jobs:
             echo "Production deployment initiated via authorized release tag $VERSION."
           fi
 
+      # Poll Production /docs endpoint (up to 30 attempts * 3s = 90s) to confirm service readiness
       - name: Await Production Server Readiness
         run: |
           PROD_URL="${{ github.event.inputs.production_url || 'https://insurance-claims-prod.onrender.com' }}"
@@ -160,12 +171,14 @@ jobs:
   # ============================================================================
   production-smoke-gate:
     name: "Stage 3: Production Smoke Sanity Gate"
-    needs: deploy-production
+    needs: deploy-production # Run only after Production deployment & health check pass
     runs-on: ubuntu-latest
     steps:
+      # Clone the release commit
       - name: Checkout Code
         uses: actions/checkout@v4
 
+      # Install JDK 17 with Maven cache
       - name: Set up Java 17 (Temurin)
         uses: actions/setup-java@v4
         with:
@@ -173,6 +186,7 @@ jobs:
           java-version: '17'
           cache: 'maven'
 
+      # Run lightweight API smoke suite (testng-smoke.xml) against live Production
       - name: Execute Production Smoke Tests (REST Assured)
         env:
           BASE_URL: ${{ github.event.inputs.production_url || 'https://insurance-claims-prod.onrender.com' }}
@@ -181,6 +195,7 @@ jobs:
           echo "Running Production Smoke Test Suite against: $BASE_URL"
           mvn test -B -f automation/pom.xml -pl api-restassured -am -DsuiteXmlFile=src/test/resources/testng-smoke.xml
 
+      # Run lightweight UI smoke suite (testng-smoke.xml) in headless Chrome against live Production
       - name: Execute Production UI Smoke Tests (Headless Chrome)
         env:
           BASE_URL: ${{ github.event.inputs.production_url || 'https://insurance-claims-prod.onrender.com' }}
@@ -191,6 +206,7 @@ jobs:
           echo "Running Production UI Smoke Suite against: $BASE_URL"
           mvn test -B -f automation/pom.xml -pl ui-selenium -am -DsuiteXmlFile=src/test/resources/testng-smoke.xml
 
+      # Archive Production smoke ExtentReports for 30 days for audit/compliance
       - name: Upload Production Smoke ExtentReports
         if: always()
         uses: actions/upload-artifact@v4
@@ -201,6 +217,7 @@ jobs:
             automation/ui-selenium/target/extent-reports/
           retention-days: 30 # Retain Production release reports for 30 days
 
+      # Publish final Production release verdict table in GitHub Actions Summary
       - name: Publish Production Release Executive Summary
         if: always()
         run: |

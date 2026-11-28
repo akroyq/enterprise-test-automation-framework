@@ -5,12 +5,15 @@
 # (Google Chrome and Mozilla Firefox) against the Live QA Environment.
 # ==============================================================================
 
+# Display name of the workflow in the GitHub Actions UI
 name: Nightly Cross-Browser Regression Gate
 
+# Workflow triggers: scheduled nightly run + manual trigger with options
 on:
   schedule:
-    # Runs at 00:00 UTC every day
+    # Runs automatically at 00:00 UTC every day (05:30 IST)
     - cron: '0 0 * * *'
+  # Allows manual execution from GitHub Actions UI with selectable TestNG suite and target URL
   workflow_dispatch:
     inputs:
       test_suite:
@@ -27,27 +30,34 @@ on:
         required: false
         default: ''
 
+# Cancel any older nightly run on the same branch if a new one starts
 concurrency:
   group: nightly-crossbrowser-${{ github.ref }}
   cancel-in-progress: true
 
+# Default environment configuration for the nightly regression
 env:
-  DEFAULT_QA_URL: "https://insurance-claims-demo.onrender.com"
-  ENV_NAME: "QA"
+  DEFAULT_QA_URL: "https://insurance-claims-demo.onrender.com" # Default Render QA endpoint
+  ENV_NAME: "QA"                                              # Environment label for ExtentReports
 
 jobs:
+  # ============================================================================
+  # Cross-Browser Matrix Job: Runs UI tests in parallel on Chrome & Firefox
+  # ============================================================================
   cross-browser-matrix:
     name: "Cross-Browser [QA]: ${{ matrix.browser }}"
     runs-on: ubuntu-latest
     strategy:
-      fail-fast: false
+      fail-fast: false # Continue running Firefox even if Chrome fails (and vice versa)
       matrix:
-        browser: [chrome, firefox]
+        browser: [chrome, firefox] # Spawns two parallel runner jobs: one per browser
 
     steps:
+      # Clone the repository onto each matrix runner
       - name: Checkout Source Code
         uses: actions/checkout@v4
 
+      # Install JDK 17 (Temurin) and cache Maven artifacts
       - name: Set up Java 17 (Temurin)
         uses: actions/setup-java@v4
         with:
@@ -55,6 +65,7 @@ jobs:
           java-version: '17'
           cache: 'maven'
 
+      # Install Python 3.12 and cache pip dependencies for the fallback FastAPI server
       - name: Set up Python 3.12 (For health check & fallback service)
         uses: actions/setup-python@v5
         with:
@@ -62,9 +73,12 @@ jobs:
           cache: 'pip'
           cache-dependency-path: demo-app/requirements.txt
 
+      # Pre-install FastAPI/Uvicorn in case the remote QA server is unavailable
       - name: Install Application Dependencies
         run: pip install -r demo-app/requirements.txt
 
+      # Resolve QA URL (manual input -> repo var -> secret -> default) and check /docs health.
+      # If remote QA is unreachable (exit code 2), start a local FastAPI fallback on port 8000.
       - name: Resolve Live QA Target Environment
         id: resolve-qa
         run: |
@@ -82,7 +96,7 @@ jobs:
                       sys.exit(0)
           except Exception as e:
               print(f'Remote QA unavailable: {e}')
-              sys.exit(2)
+              sys.exit(2) # Trigger local fallback server
           " || {
             EXIT_CODE=$?
             if [ $EXIT_CODE -eq 2 ]; then
@@ -95,6 +109,7 @@ jobs:
             fi
           }
 
+      # Execute Selenium UI tests in headless mode for the current matrix browser
       - name: Execute UI Suite on ${{ matrix.browser }} (Live QA)
         env:
           BASE_URL: ${{ env.TARGET_QA_URL }}
@@ -106,6 +121,7 @@ jobs:
           echo "Executing on ${{ matrix.browser }} against Live QA: $BASE_URL"
           mvn test -B -f automation/pom.xml -pl ui-selenium -am -DsuiteXmlFile="$SUITE_FILE" -Dbrowser=${{ matrix.browser }}
 
+      # Archive browser-specific ExtentReports, Surefire logs, and failure screenshots for 14 days
       - name: Upload Cross-Browser Reports (${{ matrix.browser }})
         if: always()
         uses: actions/upload-artifact@v4
@@ -117,6 +133,7 @@ jobs:
             automation/ui-selenium/target/screenshots/
           retention-days: 14
 
+      # Publish a Markdown summary table per browser in the GitHub Actions Summary tab
       - name: Publish Matrix Step Summary
         if: always()
         run: |
