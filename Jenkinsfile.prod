@@ -1,0 +1,175 @@
+// ==============================================================================
+// Jenkins Declarative Pipeline: Production Release & Post-Deployment Smoke Gate
+// ==============================================================================
+// Runs on merges to 'main' or 'v*' release tags (enterprise-claims-prod job):
+//   1. Build & Compile all Maven modules
+//   2. QA Pre-Flight API Verification (unless skipped)
+//   3. Human Approval Gate ('Approve & Deploy' by sumansingh)
+//   4. Production Deploy & Health Check (/docs polling)
+//   5. Production Smoke Sanity Gate (testng-smoke.xml API + UI)
+// ==============================================================================
+
+pipeline {
+    // Run on any available Jenkins agent (EC2 controller node)
+    agent any
+
+    options {
+        // Retain only the last 10 release builds
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+        // Never allow concurrent Production deployments
+        disableConcurrentBuilds()
+        // Prefix console output with timestamps
+        timestamps()
+    }
+
+    // Build parameters for manual releases or tag rollbacks
+    parameters {
+        string(
+            name: 'RELEASE_VERSION',
+            defaultValue: 'v1.3.0',
+            description: 'Release version tag or label'
+        )
+        string(
+            name: 'PRODUCTION_URL',
+            defaultValue: 'https://insurance-claims-prod.onrender.com',
+            description: 'Target Production Base URL'
+        )
+        booleanParam(
+            name: 'RUN_QA_PREFLIGHT',
+            defaultValue: true,
+            description: 'Verify QA API gate before Production approval'
+        )
+        booleanParam(
+            name: 'RUN_UI_SMOKE',
+            defaultValue: true,
+            description: 'Run Headless Chrome UI smoke tests after Production deploy'
+        )
+    }
+
+    environment {
+        DEFAULT_QA_URL = 'https://insurance-claims-demo.onrender.com'
+        BROWSER        = 'chrome'
+        HEADLESS       = 'true'
+    }
+
+    stages {
+        // ----------------------------------------------------------------------
+        // Stage 1: Verify clean Maven compilation for the release candidate
+        // ----------------------------------------------------------------------
+        stage('1. Verify Build & Compile') {
+            steps {
+                echo "Verifying build integrity for release ${params.RELEASE_VERSION}..."
+                sh 'mvn clean test-compile -B -f automation/pom.xml'
+            }
+        }
+
+        // ----------------------------------------------------------------------
+        // Stage 2: Pre-Flight API verification against QA before Production
+        // ----------------------------------------------------------------------
+        stage('2. QA Pre-Flight Verification') {
+            when {
+                expression { return params.RUN_QA_PREFLIGHT }
+            }
+            steps {
+                sh 'BASE_URL="${DEFAULT_QA_URL}" ENV=QA mvn test -B -f automation/pom.xml -pl api-restassured -am'
+            }
+        }
+
+        // ----------------------------------------------------------------------
+        // Stage 3: Human Manual Approval Gate (Protected by 'sumansingh')
+        // ----------------------------------------------------------------------
+        stage('3. Human Approval Gate') {
+            steps {
+                script {
+                    // Pauses up to 24h until 'sumansingh' clicks "Approve & Deploy"
+                    timeout(time: 24, unit: 'HOURS') {
+                        def approver = input(
+                            id: 'prod-approval',
+                            message: "Approve Production Deployment for ${params.RELEASE_VERSION}?",
+                            ok: 'Approve & Deploy',
+                            submitter: 'sumansingh',
+                            submitterParameter: 'APPROVED_BY'
+                        )
+                        echo "Production deployment approved by: ${approver}"
+                    }
+                }
+            }
+        }
+
+        // ----------------------------------------------------------------------
+        // Stage 4: Trigger Production Deployment & Poll /docs Readiness
+        // ----------------------------------------------------------------------
+        stage('4. Production Deploy & Health Check') {
+            steps {
+                script {
+                    def prodUrl = params.PRODUCTION_URL.trim().replaceAll('/+$', '')
+                    env.TARGET_PROD_URL = prodUrl
+
+                    echo "Deploying ${params.RELEASE_VERSION} to Production at ${prodUrl}..."
+
+                    // Trigger Render Deploy Hook only if configured via Jenkins Credentials/Env (never hardcoded)
+                    sh '''
+                        if [ -n "${RENDER_PROD_DEPLOY_HOOK:-}" ]; then
+                            echo "Triggering Render Production Deploy Hook..."
+                            curl -s -X POST "${RENDER_PROD_DEPLOY_HOOK}"
+                        else
+                            echo "Proceeding with authorized release ${RELEASE_VERSION} (no deploy hook env set)."
+                        fi
+                    '''
+
+                    // Poll Production /docs endpoint up to 90s (30 attempts * 3s)
+                    sh """
+                        python3 -c "
+import urllib.request, time, sys
+url = '${prodUrl}/docs'
+for attempt in range(1, 31):
+    try:
+        req = urllib.request.Request(url, headers={'User-Agent': 'Jenkins-Prod-Bot/1.0'})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            if resp.status == 200:
+                print(f'Production healthy on attempt {attempt}: {url}')
+                sys.exit(0)
+    except Exception as e:
+        print(f'Waiting for Production ({attempt}/30)...')
+        time.sleep(3)
+print('Production health check timed out.')
+sys.exit(1)
+"
+                    """
+                }
+            }
+        }
+
+        // ----------------------------------------------------------------------
+        // Stage 5: Post-Deployment Production Smoke Sanity Gate
+        // ----------------------------------------------------------------------
+        stage('5. Production Smoke Sanity Gate') {
+            steps {
+                // Run lightweight API smoke tests against Production
+                sh 'BASE_URL="${TARGET_PROD_URL}" ENV=Production mvn test -B -f automation/pom.xml -pl api-restassured -am -DsuiteXmlFile=src/test/resources/testng-smoke.xml'
+                // Run lightweight UI smoke tests against Production if enabled
+                script {
+                    if (params.RUN_UI_SMOKE) {
+                        sh 'BASE_URL="${TARGET_PROD_URL}" ENV=Production mvn test -B -f automation/pom.xml -pl ui-selenium -am -DsuiteXmlFile=src/test/resources/testng-smoke.xml'
+                    }
+                }
+            }
+        }
+    }
+
+    // --------------------------------------------------------------------------
+    // Post-Build Actions: Publish Surefire results & archive ExtentReports
+    // --------------------------------------------------------------------------
+    post {
+        always {
+            junit allowEmptyResults: true, testResults: '**/target/surefire-reports/*.xml'
+            archiveArtifacts artifacts: '**/target/extent-reports/**, **/target/surefire-reports/**, **/target/screenshots/**', allowEmptyArchive: true
+        }
+        success {
+            echo "Production Release ${params.RELEASE_VERSION} is LIVE and VERIFIED!"
+        }
+        failure {
+            echo "Production Release ${params.RELEASE_VERSION} FAILED! Check ExtentReports or rollback."
+        }
+    }
+}
