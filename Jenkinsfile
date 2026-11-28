@@ -1,16 +1,16 @@
 // ==============================================================================
 // Jenkins Declarative Pipeline: Enterprise Insurance Claims Platform
 // ==============================================================================
-// Unified CI/CD Lifecycle controlled by the DEPLOY_TARGET parameter:
-//   - QA Mode (Default):
+// Unified CI/CD Lifecycle (Auto-detects QA vs PRODUCTION by branch/tag):
+//   - QA Mode (qa branch or DEPLOY_TARGET=QA):
 //       1. Build & Compile all Maven modules
 //       2. Run Python FastAPI (pytest) & Java Core (TestNG) unit tests
 //       3. Verify Live QA health (or start a local FastAPI fallback on port 8000)
 //       4. Run REST Assured API regression suite against QA
 //       5. Run Selenium Headless Chrome UI suite against QA
-//   - PRODUCTION Mode:
+//   - PRODUCTION Mode (main branch, v* tags, or DEPLOY_TARGET=PRODUCTION):
 //       1-4. Run Build, Unit Tests, and QA Pre-flight API verification
-//       6.   Pause at Human Approval Gate ('Approve & Deploy')
+//       6.   Pause at Human Approval Gate ('Approve & Deploy' by sumansingh)
 //       7.   Trigger Production deployment (if hook set) & poll /docs health
 //       8.   Run Production API & UI Smoke Sanity Gate (testng-smoke.xml)
 // ==============================================================================
@@ -32,8 +32,8 @@ pipeline {
     parameters {
         choice(
             name: 'DEPLOY_TARGET',
-            choices: ['QA', 'PRODUCTION'],
-            description: 'QA = CI & QA Regression | PRODUCTION = Release with Human Approval Gate'
+            choices: ['AUTO', 'QA', 'PRODUCTION'],
+            description: 'AUTO = QA on qa branch, PRODUCTION on main/tags | Or force QA / PRODUCTION'
         )
         string(
             name: 'RELEASE_VERSION',
@@ -62,6 +62,27 @@ pipeline {
     }
 
     stages {
+        // ----------------------------------------------------------------------
+        // Stage 0: Determine effective target (QA vs PRODUCTION)
+        // ----------------------------------------------------------------------
+        stage('0. Resolve Pipeline Mode') {
+            steps {
+                script {
+                    def branch = (env.GIT_BRANCH ?: '').toLowerCase()
+                    if (params.DEPLOY_TARGET == 'AUTO') {
+                        if (branch.endsWith('/main') || branch == 'main' || branch.contains('tags/') || branch.startsWith('v')) {
+                            env.EFFECTIVE_TARGET = 'PRODUCTION'
+                        } else {
+                            env.EFFECTIVE_TARGET = 'QA'
+                        }
+                    } else {
+                        env.EFFECTIVE_TARGET = params.DEPLOY_TARGET
+                    }
+                    echo "Branch=${env.GIT_BRANCH ?: 'N/A'} | Effective Mode=${env.EFFECTIVE_TARGET}"
+                }
+            }
+        }
+
         // ----------------------------------------------------------------------
         // Stage 1: Compile all Maven modules without executing tests yet
         // ----------------------------------------------------------------------
@@ -96,7 +117,7 @@ pipeline {
             steps {
                 script {
                     // Use custom URL only when running in QA mode and parameter is non-empty
-                    def qaUrl = (params.DEPLOY_TARGET == 'QA' && params.TARGET_ENV_URL?.trim())
+                    def qaUrl = (env.EFFECTIVE_TARGET == 'QA' && params.TARGET_ENV_URL?.trim())
                         ? params.TARGET_ENV_URL.trim()
                         : env.DEFAULT_QA_URL
                     qaUrl = qaUrl.replaceAll('/+$', '')
@@ -154,7 +175,7 @@ except Exception as e:
         // ----------------------------------------------------------------------
         stage('5. Selenium UI Suite (QA Headless Chrome)') {
             when {
-                expression { return params.RUN_UI_TESTS && params.DEPLOY_TARGET == 'QA' }
+                expression { return params.RUN_UI_TESTS && env.EFFECTIVE_TARGET == 'QA' }
             }
             steps {
                 sh 'BASE_URL="${TARGET_QA_URL}" ENV=QA mvn test -B -f automation/pom.xml -pl ui-selenium -am'
@@ -166,18 +187,21 @@ except Exception as e:
         // ----------------------------------------------------------------------
         stage('6. Human Approval Gate (Production)') {
             when {
-                expression { return params.DEPLOY_TARGET == 'PRODUCTION' }
+                expression { return env.EFFECTIVE_TARGET == 'PRODUCTION' }
             }
             steps {
                 script {
-                    // Pauses the pipeline until an authorized user clicks "Approve & Deploy"
-                    def approver = input(
-                        id: 'prod-approval',
-                        message: "Approve Production Deployment for ${params.RELEASE_VERSION}?",
-                        ok: 'Approve & Deploy',
-                        submitterParameter: 'APPROVED_BY'
-                    )
-                    echo "Production deployment approved by: ${approver}"
+                    // Pauses up to 24h until 'sumansingh' clicks "Approve & Deploy"
+                    timeout(time: 24, unit: 'HOURS') {
+                        def approver = input(
+                            id: 'prod-approval',
+                            message: "Approve Production Deployment for ${params.RELEASE_VERSION}?",
+                            ok: 'Approve & Deploy',
+                            submitter: 'sumansingh',
+                            submitterParameter: 'APPROVED_BY'
+                        )
+                        echo "Production deployment approved by: ${approver}"
+                    }
                 }
             }
         }
@@ -187,7 +211,7 @@ except Exception as e:
         // ----------------------------------------------------------------------
         stage('7. Production Deploy & Health Check') {
             when {
-                expression { return params.DEPLOY_TARGET == 'PRODUCTION' }
+                expression { return env.EFFECTIVE_TARGET == 'PRODUCTION' }
             }
             steps {
                 script {
@@ -235,7 +259,7 @@ sys.exit(1)
         // ----------------------------------------------------------------------
         stage('8. Production Smoke Sanity Gate') {
             when {
-                expression { return params.DEPLOY_TARGET == 'PRODUCTION' }
+                expression { return env.EFFECTIVE_TARGET == 'PRODUCTION' }
             }
             steps {
                 // Run lightweight API smoke tests against Production
@@ -268,10 +292,10 @@ sys.exit(1)
             archiveArtifacts artifacts: '**/target/extent-reports/**, **/target/surefire-reports/**, **/target/screenshots/**', allowEmptyArchive: true
         }
         success {
-            echo "Jenkins Pipeline (${params.DEPLOY_TARGET}) PASSED!"
+            echo "Jenkins Pipeline (${env.EFFECTIVE_TARGET ?: params.DEPLOY_TARGET}) PASSED!"
         }
         failure {
-            echo "Jenkins Pipeline (${params.DEPLOY_TARGET}) FAILED! Check archived ExtentReports and Surefire logs."
+            echo "Jenkins Pipeline (${env.EFFECTIVE_TARGET ?: params.DEPLOY_TARGET}) FAILED! Check archived ExtentReports and Surefire logs."
         }
     }
 }
